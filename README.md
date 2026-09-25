@@ -1,82 +1,175 @@
 # deepagents-sbx-playground
 
-A runnable playground for the **Docker Cloud Sandboxes** path of
-[`deepagents-sbx`](https://pypi.org/project/deepagents-sbx/).
+Runnable playgrounds for the **Docker Cloud Sandboxes** path of
+[`deepagents-sbx`](https://github.com/restuhaqza/deepagents-sbx):
 
-`cloud_playground.py` drives real cloud sandboxes through the package and prints
-a PASS/FAIL report — useful for verifying a new `sbx` release, a new
-`deepagents-sbx` version, or a Docker account's cloud setup.
-
-## What it checks
-
-| Group | Checks |
+| Script | What it is |
 |---|---|
-| offline | `sbx` present, every billable shape resolves, an invalid shape is rejected *before* any API call |
-| cloud | auth + listing, create, exec basics, `python3`, command timeout (remote kill), large-output bounding, network-egress probe, `write`/`read`/`edit`/`ls`/`grep`/`glob`, a 1 MiB binary round-trip, TTL inspect + extend, remove |
-| optional | one real Deep Agents turn (`--agent`) |
+| **`chat_playground.py`** | An interactive terminal chat with a Deep Agent whose tools (`execute`, `write_file`, `edit_file`, …) run **inside a Docker Cloud Sandbox microVM** — not on your machine. |
+| **`cloud_playground.py`** | A non-interactive PASS/FAIL report that exercises the cloud backend end to end. |
 
-Cloud sandboxes are **billable**, so the script is built to be safe:
+The chat playground is the quickest way to *watch* an agent plan, run code, and
+edit files inside a disposable sandbox. It defaults to DeepSeek's official API
+(`deepseek-flash` = **DeepSeek-V4.1-Flash**) and is configured entirely through
+a `.env` file.
 
-- it defaults to the cheapest `micro` shape with a short TTL (`10m`, delete on timeout) and `auto_remove=True`;
-- it deletes the sandbox in a `finally` block, so Ctrl-C still cleans up;
-- it refuses to create anything without an interactive confirmation (or `--yes`).
+> Cloud sandboxes are **billable**. Both scripts default to the cheapest `micro`
+> shape, a short TTL, `auto_remove=True`, and clean up in a `finally` block, so
+> Ctrl-C still tears everything down.
 
-## Prerequisites
+## Quick start (chat)
 
 ```bash
+# 1. Docker Sandboxes prerequisites (once)
 sbx login
-sbx --cloud policy init balanced   # optional; cloud egress defaults to deny-all
+sbx --cloud policy init balanced      # optional; cloud egress is deny-all by default
+
+# 2. Configure the model
+cp .env.example .env                  # then set LLM_API_KEY
+
+# 3. Validate config + auth without creating anything
+uv run chat_playground.py --check
+
+# 4. Chat (prompts before creating the billable sandbox)
+uv run chat_playground.py
 ```
 
-## Run
-
-With [uv](https://docs.astral.sh/uv/) (creates `.venv`, installs deps):
-
-```bash
-uv run cloud_playground.py --dry-run   # offline shape checks, no login, no cost
-uv run cloud_playground.py             # full run, prompts before creating (billable)
-uv run cloud_playground.py --yes       # non-interactive
-```
-
-With pip:
+With pip instead of [uv](https://docs.astral.sh/uv/):
 
 ```bash
 python -m venv .venv && . .venv/bin/activate
-pip install deepagents-sbx deepagents
-python cloud_playground.py --dry-run
+pip install -r <(uv export --no-hashes)   # or: pip install deepagents deepagents-sbx langchain-deepseek langchain-openai python-dotenv
+python chat_playground.py --check
 ```
 
-## Options
+### A typical session
 
-| Flag | Default | Meaning |
+```text
+you › write a Python script that prints the first 10 primes, then run it
+
+assistant › I'll create the script and run it.
+  ⚙ write_file {"file_path": "/home/agent/workspace/primes.py", "content": "..."}
+     ↳ Updated file /home/agent/workspace/primes.py [write_file]
+  ⚙ execute {"command": "python3 /home/agent/workspace/primes.py"}
+     ↳ 2 3 5 7 11 13 17 19 23 29
+
+assistant › Done — created /home/agent/workspace/primes.py and it prints 2 3 5 7 11 13 17 19 23 29.
+  tokens: in=1530 out=212 total=1742
+```
+
+Everything the agent does happens inside the sandbox. Use `/download` to pull a
+file out for inspection.
+
+## In-chat commands
+
+| Command | Purpose |
+|---|---|
+| `/help` | list commands |
+| `/exit`, `/quit` | leave (removes the sandbox unless `--keep`) |
+| `/reset` | start a fresh conversation, keep the sandbox |
+| `/sandbox` | show sandbox name/id/shape/TTL/working dir |
+| `/ls [path]` | list files inside the sandbox |
+| `/read <path>` | print a file from the sandbox |
+| `/download <path> [name]` | copy a sandbox file to the local download dir |
+| `/ttl` | show the cloud TTL/expiration |
+| `/extend <duration>` | extend the TTL (e.g. `/extend 15m`) |
+| `/reasoning [on\|off]` | toggle streaming the model's chain-of-thought |
+| `/clear` | clear the terminal |
+
+Anything else is sent to the agent.
+
+## Configuration (`.env`)
+
+Loaded in order: `.env`, then `.env.local` (overrides, git-ignored). CLI flags
+override env. See `.env.example` for the full, commented list.
+
+| Variable | Default | Meaning |
 |---|---|---|
-| `--shape` | `micro` | Billable shape: `micro` / `small` / `medium` / `large` / `xl` |
-| `--ttl` | `10m` | Sandbox TTL (cost control) |
-| `--name` | `dagsbx-playground-<pid>` | Sandbox name |
-| `--timeout` | `60` | Per-command timeout in seconds |
-| `--keep` | off | Keep the sandbox instead of removing it (**still billable**) |
-| `--yes` | off | Skip the confirmation prompt |
-| `--dry-run` | off | Offline checks only; never talks to the cloud |
-| `--json` | off | Print the full report as JSON |
-| `--agent` | off | Also run one real Deep Agents turn |
-| `--model` | `anthropic:claude-sonnet-4-5` | Model for `--agent` |
+| `LLM_PROVIDER` | `deepseek` | `deepseek` (official API) or `openai` (any OpenAI-compatible endpoint) |
+| `LLM_MODEL` | `deepseek-flash` | Model name |
+| `LLM_API_KEY` | — | API key (falls back to `DEEPSEEK_API_KEY` / `OPENAI_API_KEY`) |
+| `LLM_BASE_URL` | `https://api.deepseek.com` | API base URL |
+| `LLM_THINKING` | `enabled` | `enabled` / `disabled` |
+| `LLM_REASONING_EFFORT` | `high` | `low` / `medium` / `high` / `max` |
+| `AGENT_SYSTEM_PROMPT` | — | extra system instructions appended to the default |
+| `AGENT_RECURSION_LIMIT` | `60` | max agent steps per turn |
+| `AGENT_SHOW_REASONING` | `false` | stream reasoning content |
+| `SBX_CLOUD` | `true` | `true` = billable cloud; `false` = local microVM |
+| `SBX_SHAPE` | `micro` | `micro` / `small` / `medium` / `large` / `xl` |
+| `SBX_TTL` | `30m` | cloud TTL before deletion |
+| `SBX_TIMEOUT` | `120` | per-command timeout (seconds) |
+| `SBX_KEEP` | `false` | keep the sandbox after exit (**still billable**) |
+| `SBX_YES` | `false` | skip the creation confirmation |
+| `DOWNLOAD_DIR` | `sandbox-downloads` | where `/download` writes |
 
-## Notes
+Useful flags: `--check`, `--local` (no cloud cost), `--shape`, `--ttl`,
+`--keep`, `--yes`, `--show-reasoning`, `--model`, `--base-url`, `--no-color`.
 
-- The **network egress probe** is informational: with the default `deny-all`
-  cloud policy it reports `egress blocked by policy` and does not fail the run.
-- **Large output** is bounded differently in the cloud: a very chatty command
-  fails with `RunExecSession: stream error: failed_precondition: requested
-  output no longer retained` (server-side retention window) instead of being
-  truncated at `max_output_bytes` as it is locally. Redirect large output to a
-  file and `download_files()` it. The playground accepts either outcome.
-- Exit code is `0` when every non-informational check passes, `1` otherwise (or
-  when aborted at the prompt).
+### Using a different OpenAI-compatible gateway
+
+```dotenv
+LLM_PROVIDER=openai
+LLM_MODEL=cmc/deepseek/deepseek-v4.1-flash
+LLM_BASE_URL=https://your-gateway.example/v1
+LLM_API_KEY=sk-...
+```
+
+## How it works
+
+```text
+chat_playground.py
+  └─ create_deep_agent(model=…, backend=SbxSandbox(cloud=True), checkpointer=InMemorySaver())
+       ├─ model  : ChatDeepSeek (thinking mode) or ChatOpenAI
+       └─ backend: SbxSandbox  ──sbx ──▶ Docker Cloud Sandbox microVM
+                    execute / read / write / edit / ls / glob / grep
+```
+
+* `SbxSandbox` implements Deep Agents' sandbox protocol; every filesystem and
+  shell tool is routed through it, so nothing touches your host.
+* A `TurnRenderer` consumes the graph's `messages` + `updates` streams: assistant
+  text streams live, and each tool call/result is printed as it happens.
+* An in-memory checkpointer keeps conversation history across turns.
+* **DeepSeek thinking mode** requires the previous turns' `reasoning_content` to
+  be echoed back whenever tools are used, or the API returns 400. LangChain's
+  OpenAI converter drops it, so `ThinkingChatDeepSeek` re-injects it.
+
+## Cost safety
+
+* cheapest `micro` shape by default, short TTL (`30m`, delete on timeout);
+* confirmation prompt before creating anything (`--yes` to skip);
+* `finally`-block cleanup, so Ctrl-C still removes the sandbox;
+* `--local` runs against a local microVM instead of the cloud (no cloud cost);
+* `/ttl` and `/extend` let you watch and adjust the lifetime mid-session.
+
+## cloud_playground.py
+
+The non-interactive checker:
+
+```bash
+uv run cloud_playground.py --dry-run   # offline shape checks, no login, no cost
+uv run cloud_playground.py             # full run, prompts first (billable)
+uv run cloud_playground.py --yes       # non-interactive
+```
+
+It validates auth/listing, create/exec, `python3`, command timeout, large-output
+bounding, a network-egress probe, `write`/`read`/`edit`/`ls`/`grep`/`glob`, a
+1 MiB binary round-trip, TTL inspect/extend, and removal — plus an optional real
+agent turn with `--agent --model <provider:model>` (using a model whose API key
+is present in your environment).
+
+## Prerequisites
+
+- Python **3.12+**
+- [`sbx` CLI](https://docs.docker.com/ai/sandboxes/) installed and logged in
+  (`sbx login`)
+- a DeepSeek (or other) API key
 
 ## Related
 
-- Library / backend: <https://github.com/restuhaqza/deepagents-sbx>
-- Docs: <https://docs.docker.com/ai/sandboxes/>
+- Backend library: <https://github.com/restuhaqza/deepagents-sbx>
+- Deep Agents: <https://github.com/langchain-ai/deepagents>
+- Docker Sandboxes docs: <https://docs.docker.com/ai/sandboxes/>
+- DeepSeek API docs: <https://api-docs.deepseek.com/>
 
 ## License
 

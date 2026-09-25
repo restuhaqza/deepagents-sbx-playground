@@ -6,3 +6,6 @@ __pycache__/
 .mypy_cache/
 .DS_Store
 *.log
+.env
+.env.local
+sandbox-downloads/
