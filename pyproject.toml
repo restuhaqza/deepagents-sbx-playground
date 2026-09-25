@@ -1,0 +1,36 @@
+[project]
+name = "deepagents-sbx-playground"
+version = "0.1.0"
+description = "Runnable Docker Cloud Sandboxes playground for deepagents-sbx"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "restuhaqza" }]
+keywords = ["deepagents", "deepagents-sbx", "docker-sandboxes", "sbx", "playground"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: Software Development :: Testing",
+]
+dependencies = [
+  "deepagents>=0.7.19",
+  "deepagents-sbx>=0.1.0",
+]
+
+# Application, not a distributable package: `uv run` installs the deps and
+# runs the script directly.
+[tool.uv]
+package = false
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "PL", "S"]
+ignore = ["PLR0913", "S603", "S607"]
