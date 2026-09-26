@@ -1,0 +1,37 @@
+{
+  "name": "deepagents-sbx-playground-ts",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Interactive TypeScript chat playground for Docker Cloud Sandboxes, run with Bun",
+  "license": "MIT",
+  "engines": {
+    "bun": ">=1.2"
+  },
+  "scripts": {
+    "start": "bun run src/index.ts",
+    "check": "bun run src/index.ts --check",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome ci .",
+    "fmt": "biome check --write .",
+    "test": "bun test",
+    "verify": "bun run lint && bun run typecheck && bun test"
+  },
+  "dependencies": {
+    "@langchain/core": "^1.2.12",
+    "@langchain/deepseek": "^1.1.13",
+    "@langchain/langgraph": "^1.4.18",
+    "@langchain/openai": "^1.5.13",
+    "deepagents": "^1.14.1",
+    "ink": "^6.0.0",
+    "langchain": "^1.5.12",
+    "react": "^19.0.0",
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.0.0",
+    "@types/bun": "^1.2.0",
+    "@types/react": "^19.0.0",
+    "typescript": "^5.7.0"
+  }
+}
