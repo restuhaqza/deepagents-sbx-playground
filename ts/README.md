@@ -9,6 +9,7 @@ It reads the *same* `.env` and accepts the *same* flags as
 
 ```bash
 bun install
+cp ../.env .env   # or pass --env-file ../.env to every command
 bun run check     # validate config + `sbx` auth, creates nothing
 bun run start     # full-screen Ink TUI (prompts before creating the sandbox)
 bun run start -- --plain   # inline REPL instead
@@ -82,4 +83,15 @@ The smoke tests are manual and need `sbx`:
 ```bash
 bun run scripts/smoke-local.ts    # real local microVM, scripted model, self-cleaning
 bun run scripts/smoke-tui.tsx     # mounts the Ink app against a fake sandbox
+bun run scripts/smoke-confirm.ts  # the billable-creation prompt resolves (pty)
 ```
+
+## Troubleshooting
+
+**The prompt looks like it hangs.** It does not: it is waiting for a keypress. Answer
+with `y`/`n` and Enter, or pass `--yes` to skip it. `scripts/smoke-confirm.ts` guards
+this path with a regression test.
+
+**`bun run start` finds no `.env`.** The playground loads `.env` and `.env.local` from
+the *current directory*. Either `cp ../.env ts/.env` (as above) or pass
+`bun run start -- --env-file ../.env`.

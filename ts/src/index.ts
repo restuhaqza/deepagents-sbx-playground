@@ -15,7 +15,6 @@
  */
 
 import { existsSync, readFileSync } from "node:fs";
-import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import { MemorySaver } from "@langchain/langgraph";
 import { createDeepAgent } from "deepagents";
@@ -179,14 +178,43 @@ async function confirm(cfg: ReturnType<typeof buildConfig>, console: Console): P
     console.error("Refusing to create a billable sandbox without a TTY. Re-run with --yes.");
     return false;
   }
-  const rl = createInterface({ input: process.stdin, output: process.stdout });
-  const answer = await new Promise<string>((resolve) => {
+
+  // Read single keypresses in raw mode so one keystroke decides the answer.
+  // A line-based readline would swallow the Enter that starts the TUI and/or
+  // leave the shared stdin paused, which looks like the program hanging.
+  const input = process.stdin;
+  const wasRaw = input.isRaw ?? false;
+  return new Promise<boolean>((resolve) => {
+    const finish = (accepted: boolean): void => {
+      input.off("data", onData);
+      if (input.isTTY) input.setRawMode(wasRaw);
+      input.pause();
+      process.stdout.write(accepted ? "y\n" : "n\n");
+      resolve(accepted);
+    };
+
+    const onData = (chunk: Buffer | string): void => {
+      const text = chunk.toString().trim().toLowerCase();
+      if (text === "\u0003") {
+        // Ctrl-C
+        process.stdout.write("\n");
+        input.off("data", onData);
+        if (input.isTTY) input.setRawMode(wasRaw);
+        resolve(false);
+        return;
+      }
+      if (text === "") {
+        finish(false); // plain Enter → the default, "No"
+        return;
+      }
+      finish(text === "y" || text === "yes");
+    };
+
     process.stdout.write(console.paint("1;33", "  Create this sandbox and start chatting? [y/N] "));
-    rl.question("", resolve);
+    if (input.isTTY) input.setRawMode(true);
+    input.resume();
+    input.on("data", onData);
   });
-  rl.close();
-  const normalized = answer.trim().toLowerCase();
-  return normalized === "y" || normalized === "yes";
 }
 
 async function main(argv: string[]): Promise<number> {

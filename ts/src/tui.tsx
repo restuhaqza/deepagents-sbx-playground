@@ -298,7 +298,10 @@ export function ChatApp({
 
   useEffect(() => {
     sink.onChangeSet(() => force((value) => value + 1));
-    const rl = createInterface({ input: process.stdin, terminal: false });
+    const input = process.stdin;
+    // `terminal: false` keeps the terminal in cooked mode so the user gets
+    // normal line editing; leaf off the raw-mode state the confirm prompt set.
+    const rl = createInterface({ input, terminal: false });
     rl.on("line", (raw) => {
       void dispatchLine(raw, cfg, sandbox, agent, sink, thread).then((keepGoing) => {
         if (!keepGoing) {

@@ -29,6 +29,17 @@ interface LooseMessage {
   tool_calls?: Array<{ name?: string; args?: unknown }> | null;
 }
 
+/**
+ * LangGraph node names whose output is a model generation.
+ *
+ * `model_request` is what Deep Agents JS emits; `model` is the Python graph's
+ * name and is kept so the renderer works against either.
+ */
+const MODEL_NODES = new Set(["model", "model_request"]);
+
+/** The node carrying tool results in both graphs. */
+const TOOL_NODE = "tools";
+
 export class TurnRenderer {
   readonly metrics = new TurnMetrics();
   private readonly sink: OutputSink;
@@ -89,18 +100,20 @@ export class TurnRenderer {
   private handleMessage(message: LooseMessage | undefined, metadata: { langgraph_node?: string } | undefined): void {
     if (!message) return;
     const node = metadata?.langgraph_node;
-    if (node === "tools") {
+    // Deep Agents JS streams tool results under the `tools` node (the Python
+    // side calls the model node `model`; the JS graph uses `model_request`).
+    if (node === TOOL_NODE) {
       this.metrics.endGeneration();
       this.closeText();
       this.closeReasoning();
       this.printToolResult(message);
       return;
     }
-    if (node !== undefined && node !== "model") return;
+    if (node !== undefined && !MODEL_NODES.has(node)) return;
 
     this.metrics.beginGeneration();
-    // Some providers attach usage to the streamed chunk; `updates` carries it
-    // too, so record whichever path reports it first.
+    // Some providers attach usage to the streamed chunk; the `updates` stream
+    // carries it too, so record whichever path reports it first.
     if (message.usage_metadata) this.metrics.addUsage(message.usage_metadata);
 
     const reasoning =
@@ -137,7 +150,7 @@ export class TurnRenderer {
   private handleUpdate(payload: unknown): void {
     if (!payload || typeof payload !== "object") return;
     for (const [node, update] of Object.entries(payload as Record<string, unknown>)) {
-      if (node !== "model" || !update || typeof update !== "object") continue;
+      if (!MODEL_NODES.has(node) || !update || typeof update !== "object") continue;
       const messages = (update as { messages?: LooseMessage[] }).messages ?? [];
       for (const message of messages) {
         this.metrics.endGeneration();

@@ -83,6 +83,46 @@ describe("TurnRenderer", () => {
     expect(sink.results).toContainEqual(["execute", "hello world"]);
   });
 
+  test("understands the Deep Agents JS node names", () => {
+    // The JS graph names the model node `model_request`; the Python graph uses
+    // `model`. Both must stream text, tool calls, and usage.
+    const sink = new RecordingSink();
+    const renderer = new TurnRenderer(sink, { showReasoning: false, showMetrics: true, contextWindow: 1000 });
+
+    renderer.handle("messages", [
+      { content: "", tool_calls: [{ name: "execute", args: { command: "echo hi" } }] },
+      { langgraph_node: "model_request" },
+    ]);
+    renderer.handle("updates", {
+      model_request: {
+        messages: [
+          {
+            content: "",
+            tool_calls: [{ name: "execute", args: { command: "echo hi" } }],
+            usage_metadata: { input_tokens: 700, output_tokens: 9, total_tokens: 709 },
+          },
+        ],
+      },
+    });
+    renderer.handle("messages", [
+      { content: "hi\n\n[Command succeeded with exit code 0]", name: "execute" },
+      { langgraph_node: "tools" },
+    ]);
+    renderer.handle("messages", [{ content: "Done." }, { langgraph_node: "model_request" }]);
+    renderer.handle("updates", {
+      model_request: {
+        messages: [{ content: "Done.", usage_metadata: { input_tokens: 900, output_tokens: 20, total_tokens: 920 } }],
+      },
+    });
+    renderer.finish();
+
+    expect(sink.calls).toContainEqual(["execute", '{"command":"echo hi"}']);
+    expect(sink.results).toContainEqual(["execute", "hi\n\n[Command succeeded with exit code 0]"]);
+    expect(sink.assistantText()).toContain("Done.");
+    expect(sink.metricsSeen[0]?.contextTokens).toBe(900);
+    expect(sink.metricsSeen[0]?.modelCalls).toBe(2);
+  });
+
   test("reports tok/s and context when usage is present", () => {
     const sink = new RecordingSink();
     const renderer = new TurnRenderer(sink, { showReasoning: false, showMetrics: true, contextWindow: 1000 });

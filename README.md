@@ -52,6 +52,7 @@ Same `.env`, same flags — run with [Bun](https://bun.sh):
 ```bash
 cd ts
 bun install
+cp ../.env .env           # load the repo's .env (or use --env-file ../.env)
 bun run check             # validate config + `sbx` auth, creates nothing
 bun run start             # full-screen Ink TUI
 bun run start -- --plain  # inline REPL
