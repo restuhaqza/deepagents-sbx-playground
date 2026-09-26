@@ -5,7 +5,8 @@ Runnable playgrounds for the **Docker Cloud Sandboxes** path of
 
 | Script | What it is |
 |---|---|
-| **`chat_playground.py`** | An interactive terminal chat with a Deep Agent whose tools (`execute`, `write_file`, `edit_file`, …) run **inside a Docker Cloud Sandbox microVM** — not on your machine. |
+| **`chat_playground.py`** | An interactive terminal chat with a Deep Agent whose tools (`execute`, `write_file`, `edit_file`, …) run **inside a Docker Cloud Sandbox microVM** — not on your machine. Full-screen TUI by default, inline REPL with `--plain`. |
+| **`chat_tui.py`** | The Textual app behind the default TUI (transcript, tool cards, status bar). |
 | **`cloud_playground.py`** | A non-interactive PASS/FAIL report that exercises the cloud backend end to end. |
 
 The chat playground is the quickest way to *watch* an agent plan, run code, and
@@ -38,11 +39,11 @@ With pip instead of [uv](https://docs.astral.sh/uv/):
 
 ```bash
 python -m venv .venv && . .venv/bin/activate
-pip install -r <(uv export --no-hashes)   # or: pip install deepagents deepagents-sbx langchain-deepseek langchain-openai python-dotenv
-python chat_playground.py --check
+pip install -r <(uv export --no-hashes)   # or: pip install deepagents deepagents-sbx langchain-deepseek langchain-openai python-dotenv textual
+python chat_playground.py --plain
 ```
 
-### A typical session
+### A typical session (inline REPL, `--plain`)
 
 ```text
 you › write a Python script that prints the first 10 primes, then run it
@@ -54,11 +55,87 @@ assistant › I'll create the script and run it.
      ↳ 2 3 5 7 11 13 17 19 23 29
 
 assistant › Done — created /home/agent/workspace/primes.py and it prints 2 3 5 7 11 13 17 19 23 29.
-  tokens: in=1530 out=212 total=1742
+  ⏱  68.4 tok/s  ·  out 212 (reasoning 96) in 3.1s
+  ⏣  context 1,530 / 1,000,000 tok (0.2%)
+  Σ  session  ·  1 turn(s)  ·  in 2,940 / out 212 tok  ·  68.4 tok/s avg
 ```
 
 Everything the agent does happens inside the sandbox. Use `/download` to pull a
 file out for inspection.
+
+### The TUI (default)
+
+On an interactive terminal the playground opens a **full-screen Textual app**:
+
+```
+┌ Deep Agents × Docker Cloud Sandboxes ───────────────────────────────┐
+│ you › write a script that prints the first 10 primes, then run it    │
+│                                                                      │
+│ ⚙ write_file                                              ▼          │
+│   {"file_path": "/home/agent/workspace/primes.py", ...}              │
+│   ↳ Updated file /home/agent/workspace/primes.py                     │
+│                                                                      │
+│ assistant ›                                                          │
+│   ## Result                                                          │
+│   Created primes.py and ran it:                                      │
+│    • prints the first 10 primes                                      │
+│                                                                      │
+│ ⏱ 68.4 tok/s · out 212 in 3.1s                                       │
+├──────────────────────────────────────────────────────────────────────┤
+│ deepseek-flash · cloud:chat-… · ttl 30m · 68 tok/s · ctx 1,530 (0.15%)│
+│ Ask the agent…                                                       │
+└ ctrl+c quit    f1 help    ctrl+l redraw                             ┘
+```
+
+* streaming **Markdown** answers, and **collapsible tool cards** (click to
+  expand args/results);
+* a **status bar** with model, sandbox, TTL, live tok/s and context usage;
+* `/help` (or `f1`) opens the command reference; `ctrl+l` redraws,
+  `ctrl+t` shows the TTL, `ctrl+c` quits.
+
+`--plain` switches to the inline REPL (also used automatically when output is
+piped or Textual is unavailable), which is friendlier for scripting.
+
+### Token metrics
+
+After each turn the playground reports:
+
+* **`⏱ tok/s`** — output tokens per second of *model generation* (reasoning
+  tokens included), with the output token count and generation time;
+* **`⏣ context`** — the size of the last prompt (the current context) against
+  the model's context window, so you can watch it grow as the conversation and
+  tool output accumulate;
+* **`Σ session`** — cumulative billed input/output tokens and the average
+  throughput for the whole session.
+
+Usage is read from DeepSeek's streamed `usage` (the models are built with
+`stream_usage=True`). The context window is auto-detected for known DeepSeek
+models and can be overridden with `LLM_CONTEXT_WINDOW`. Hide the block with
+`--no-metrics`.
+
+### Markdown rendering
+
+Assistant replies are rendered as **Markdown** in the terminal — headings,
+lists, tables, block quotes, and syntax-highlighted code blocks:
+
+```text
+assistant ›
+Summary
+
+I created /home/agent/workspace/primes.py and ran it.
+
+ • It prints the first 10 primes
+ • Uses a simple trial-division check
+
+ def is_prime(n: int) -> bool:
+     return n > 1 and all(n % d for d in range(2, int(n ** 0.5) + 1))
+
+▌ Verified by running python3 primes.py.
+```
+
+On an interactive terminal the Markdown streams live as tokens arrive. When
+output is piped (e.g. `| tee log`), it falls back to plain text so logs stay
+clean. Disable it with `--no-markdown` or `RENDER_MARKDOWN=false`.
 
 ## In-chat commands
 
@@ -91,9 +168,12 @@ override env. See `.env.example` for the full, commented list.
 | `LLM_BASE_URL` | `https://api.deepseek.com` | API base URL |
 | `LLM_THINKING` | `enabled` | `enabled` / `disabled` |
 | `LLM_REASONING_EFFORT` | `high` | `low` / `medium` / `high` / `max` |
+| `LLM_CONTEXT_WINDOW` | auto | context window in tokens for the usage % display |
 | `AGENT_SYSTEM_PROMPT` | — | extra system instructions appended to the default |
 | `AGENT_RECURSION_LIMIT` | `60` | max agent steps per turn |
 | `AGENT_SHOW_REASONING` | `false` | stream reasoning content |
+| `AGENT_SHOW_METRICS` | `true` | show the per-turn tok/s + context line |
+| `RENDER_MARKDOWN` | `true` | render assistant replies as Markdown |
 | `SBX_CLOUD` | `true` | `true` = billable cloud; `false` = local microVM |
 | `SBX_SHAPE` | `micro` | `micro` / `small` / `medium` / `large` / `xl` |
 | `SBX_TTL` | `30m` | cloud TTL before deletion |
@@ -103,7 +183,8 @@ override env. See `.env.example` for the full, commented list.
 | `DOWNLOAD_DIR` | `sandbox-downloads` | where `/download` writes |
 
 Useful flags: `--check`, `--local` (no cloud cost), `--shape`, `--ttl`,
-`--keep`, `--yes`, `--show-reasoning`, `--model`, `--base-url`, `--no-color`.
+`--keep`, `--yes`, `--show-reasoning`, `--no-metrics`, `--context-window`,
+`--no-markdown`, `--plain`, `--model`, `--base-url`, `--no-color`.
 
 ### Using a different OpenAI-compatible gateway
 
@@ -122,12 +203,20 @@ chat_playground.py
        ├─ model  : ChatDeepSeek (thinking mode) or ChatOpenAI
        └─ backend: SbxSandbox  ──sbx ──▶ Docker Cloud Sandbox microVM
                     execute / read / write / edit / ls / glob / grep
+
+chat_playground.TurnRenderer  ──drives──▶  OutputSink
+                                             ├─ Console      (plain REPL + piped output)
+                                             └─ chat_tui     (Textual full-screen app)
 ```
 
 * `SbxSandbox` implements Deep Agents' sandbox protocol; every filesystem and
   shell tool is routed through it, so nothing touches your host.
 * A `TurnRenderer` consumes the graph's `messages` + `updates` streams: assistant
-  text streams live, and each tool call/result is printed as it happens.
+  text streams live, each tool call/result is rendered as it happens, and token
+  usage is turned into tok/s + context metrics. It writes to an `OutputSink`, so
+  the plain REPL and the TUI share one code path and differ only in presentation.
+* The TUI runs the agent in a Textual thread worker and marshals every UI update
+  back to the app thread (`call_from_thread`), keeping widget access single-threaded.
 * An in-memory checkpointer keeps conversation history across turns.
 * **DeepSeek thinking mode** requires the previous turns' `reasoning_content` to
   be echoed back whenever tools are used, or the API returns 400. LangChain's
@@ -163,6 +252,24 @@ is present in your environment).
 - [`sbx` CLI](https://docs.docker.com/ai/sandboxes/) installed and logged in
   (`sbx login`)
 - a DeepSeek (or other) API key
+
+## Development
+
+```bash
+make help        # list all targets
+make sync        # install runtime + dev dependencies (uv sync)
+make verify      # what CI runs: lint + mypy + tests
+```
+
+Individual targets: `make lint`, `make fmt`, `make typecheck`, `make test`,
+`make check`, `make chat`, `make cloud`, `make clean`.
+
+Tooling lives in `pyproject.toml` (`[dependency-groups] dev`, ruff, pytest,
+mypy) and `.editorconfig`. Tests in `tests/` are fully **offline** — they use
+pure helpers, in-memory fakes, and a scripted model with an in-memory backend,
+so they never touch the network or create a cloud sandbox. `tests/test_chat_tui.py`
+drives the Textual app headlessly via `run_test`, so the TUI is covered in CI
+too. CI runs the same checks on Python 3.12–3.14 (`uv sync --locked`).
 
 ## Related
 
