@@ -1,13 +1,13 @@
 [project]
 name = "deepagents-sbx-playground"
 version = "0.1.0"
-description = "Runnable Docker Cloud Sandboxes playground for deepagents-sbx"
+description = "Interactive chat + checks for Docker Cloud Sandboxes via deepagents-sbx"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "restuhaqza" }]
-keywords = ["deepagents", "deepagents-sbx", "docker-sandboxes", "sbx", "playground"]
+keywords = ["deepagents", "deepagents-sbx", "docker-sandboxes", "sbx", "playground", "chat", "repl"]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Intended Audience :: Developers",
@@ -23,12 +23,21 @@ dependencies = [
   "langchain-deepseek>=1.1.1",
   "langchain-openai>=1.6.6",
   "python-dotenv>=1.2.3",
+  "textual>=8.2",
 ]
 
 # Application, not a distributable package: `uv run` installs the deps and
 # runs the script directly.
 [tool.uv]
 package = false
+
+[dependency-groups]
+dev = [
+  "mypy>=1.11",
+  "pytest>=8.0",
+  "pytest-asyncio>=0.24",
+  "ruff>=0.7",
+]
 
 [tool.ruff]
 line-length = 120
@@ -37,3 +46,21 @@ target-version = "py312"
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "PL", "S"]
 ignore = ["PLR0913", "S603", "S607"]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests legitimately use bare asserts and magic numbers.
+"tests/**" = ["S101", "PLR2004"]
+
+[tool.pytest.ini_options]
+addopts = "-q"
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+
+[tool.mypy]
+python_version = "3.12"
+check_untyped_defs = true
+ignore_missing_imports = true
+warn_redundant_casts = true
+warn_unused_ignores = false
+
