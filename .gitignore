@@ -9,3 +9,8 @@ __pycache__/
 .env
 .env.local
 sandbox-downloads/
+
+# TypeScript playground (ts/)
+node_modules/
+ts/dist/
+coverage/
