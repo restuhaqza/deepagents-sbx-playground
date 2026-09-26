@@ -26,15 +26,27 @@ export class ReasoningEchoChatDeepSeek extends ChatDeepSeek {
   }
 }
 
-/** Extra kwargs the DeepSeek client accepts but LangChain does not type. */
+/** Constructor fields for `ChatDeepSeek` that its own types omit. */
 interface DeepSeekExtras {
+  model: string;
   apiKey: string;
-  apiBase: string;
+  /**
+   * The endpoint. `@langchain/deepseek` hardcodes
+   * `configuration.baseURL = "https://api.deepseek.com"` and spreads
+   * `fields.configuration` over it, so this is the supported override —
+   * there is no `apiBase` field.
+   */
+  configuration: { baseURL: string };
   maxRetries: number;
   streamUsage: boolean;
   reasoningEffort?: string;
   temperature?: number;
-  extraBody?: Record<string, unknown>;
+  /**
+   * Extra JSON body fields, for anything the client does not model itself
+   * (here: `thinking`). `extraBody` is a Python-only kwarg; on the JS side the
+   * equivalent is `modelKwargs`, which is merged into the request body.
+   */
+  modelKwargs?: Record<string, unknown>;
 }
 
 /**
@@ -49,15 +61,18 @@ export function buildModel(cfg: Config): BaseChatModel {
   }
 
   if (cfg.provider === "deepseek") {
+    // `model` is required: ChatDeepSeek defaults to "gpt-3.5-turbo" otherwise,
+    // which DeepSeek's API rejects with a 400.
     const extras: DeepSeekExtras = {
+      model: cfg.model,
       apiKey: cfg.apiKey,
-      apiBase: cfg.baseUrl,
+      configuration: { baseURL: cfg.baseUrl },
       maxRetries: 2,
       streamUsage: true,
     };
     if (cfg.reasoningEffort) extras.reasoningEffort = cfg.reasoningEffort;
     if (["disabled", "off", "none"].includes(cfg.thinking)) {
-      extras.extraBody = { thinking: { type: "disabled" } };
+      extras.modelKwargs = { thinking: { type: "disabled" } };
       if (cfg.temperature !== undefined) extras.temperature = cfg.temperature;
     }
     return new ChatDeepSeek(extras as ConstructorParameters<typeof ChatDeepSeek>[0]);
