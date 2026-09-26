@@ -1,22 +1,24 @@
 # deepagents-sbx-playground
 
 Runnable playgrounds for the **Docker Cloud Sandboxes** path of
-[`deepagents-sbx`](https://github.com/restuhaqza/deepagents-sbx):
+[`deepagents-sbx`](https://github.com/restuhaqza/deepagents-sbx), in **Python** and
+**TypeScript/Bun**. Both read the same `.env`, take the same flags, and talk to the same
+agent — pick whichever runtime you prefer.
 
 | Script | What it is |
 |---|---|
 | **`chat_playground.py`** | An interactive terminal chat with a Deep Agent whose tools (`execute`, `write_file`, `edit_file`, …) run **inside a Docker Cloud Sandbox microVM** — not on your machine. Full-screen TUI by default, inline REPL with `--plain`. |
 | **`chat_tui.py`** | The Textual app behind the default TUI (transcript, tool cards, status bar). |
 | **`cloud_playground.py`** | A non-interactive PASS/FAIL report that exercises the cloud backend end to end. |
+| **`ts/`** | The TypeScript twin, run with **Bun** (`bun run start`). Ink TUI, its own `sbx`-backed sandbox backend. See [`ts/README.md`](ts/README.md). |
 
 The chat playground is the quickest way to *watch* an agent plan, run code, and
 edit files inside a disposable sandbox. It defaults to DeepSeek's official API
 (`deepseek-flash` = **DeepSeek-V4.1-Flash**) and is configured entirely through
 a `.env` file.
 
-> Cloud sandboxes are **billable**. Both scripts default to the cheapest `micro`
-> shape, a short TTL, `auto_remove=True`, and clean up in a `finally` block, so
-> Ctrl-C still tears everything down.
+> Cloud sandboxes are **billable**. Every script defaults to the cheapest `micro`
+> shape, a short TTL, and removal on exit, so Ctrl-C still tears everything down.
 
 ## Quick start (chat)
 
@@ -42,6 +44,20 @@ python -m venv .venv && . .venv/bin/activate
 pip install -r <(uv export --no-hashes)   # or: pip install deepagents deepagents-sbx langchain-deepseek langchain-openai python-dotenv textual
 python chat_playground.py --plain
 ```
+
+### Quick start (TypeScript / Bun)
+
+Same `.env`, same flags — run with [Bun](https://bun.sh):
+
+```bash
+cd ts
+bun install
+bun run check             # validate config + `sbx` auth, creates nothing
+bun run start             # full-screen Ink TUI
+bun run start -- --plain  # inline REPL
+```
+
+See [`ts/README.md`](ts/README.md) for the design notes.
 
 ### A typical session (inline REPL, `--plain`)
 
@@ -222,6 +238,11 @@ chat_playground.TurnRenderer  ──drives──▶  OutputSink
   be echoed back whenever tools are used, or the API returns 400. LangChain's
   OpenAI converter drops it, so `ThinkingChatDeepSeek` re-injects it.
 
+The TypeScript version mirrors this shape: `src/sbx-sandbox.ts` extends the JS
+`BaseSandbox` (three primitives: `execute`, `uploadFiles`, `downloadFiles`) and the
+Ink TUI shares the same `OutputSink` plumbing as its console. See
+[`ts/README.md`](ts/README.md).
+
 ## Cost safety
 
 * cheapest `micro` shape by default, short TTL (`30m`, delete on timeout);
@@ -249,6 +270,7 @@ is present in your environment).
 ## Prerequisites
 
 - Python **3.12+**
+- [Bun](https://bun.sh) **1.2+** for the TypeScript playground
 - [`sbx` CLI](https://docs.docker.com/ai/sandboxes/) installed and logged in
   (`sbx login`)
 - a DeepSeek (or other) API key
@@ -257,24 +279,33 @@ is present in your environment).
 
 ```bash
 make help        # list all targets
-make sync        # install runtime + dev dependencies (uv sync)
-make verify      # what CI runs: lint + mypy + tests
+make sync        # install Python runtime + dev dependencies (uv sync)
+make verify      # what CI runs for Python: lint + mypy + tests
+
+make ts-sync     # install TypeScript dependencies (bun install)
+make ts-verify   # what CI runs for TypeScript: biome + tsc + bun test
+make verify-all  # both suites
 ```
 
-Individual targets: `make lint`, `make fmt`, `make typecheck`, `make test`,
-`make check`, `make chat`, `make cloud`, `make clean`.
+Individual Python targets: `make lint`, `make fmt`, `make typecheck`, `make test`,
+`make check`, `make chat`, `make cloud`. TypeScript equivalents are prefixed with
+`ts-`: `make ts-lint`, `make ts-fmt`, `make ts-typecheck`, `make ts-test`,
+`make ts-check`, `make ts-chat`. `make clean` clears both.
 
-Tooling lives in `pyproject.toml` (`[dependency-groups] dev`, ruff, pytest,
-mypy) and `.editorconfig`. Tests in `tests/` are fully **offline** — they use
-pure helpers, in-memory fakes, and a scripted model with an in-memory backend,
-so they never touch the network or create a cloud sandbox. `tests/test_chat_tui.py`
-drives the Textual app headlessly via `run_test`, so the TUI is covered in CI
-too. CI runs the same checks on Python 3.12–3.14 (`uv sync --locked`).
+Tooling lives in `pyproject.toml` (`[dependency-groups] dev`, ruff, pytest, mypy),
+`ts/biome.json`, and `ts/tsconfig.json`. Every test suite is fully **offline** — they
+use pure helpers, in-memory fakes, and scripted models with in-memory backends, so
+they never touch the network or create a cloud sandbox. The Python TUI is driven
+headlessly via Textual's `run_test`; the Ink TUI is exercised through its
+`dispatchLine`/`TuiSink` seam. CI runs the Python checks on 3.12–3.14 and the
+TypeScript checks on Bun.
 
 ## Related
 
 - Backend library: <https://github.com/restuhaqza/deepagents-sbx>
-- Deep Agents: <https://github.com/langchain-ai/deepagents>
+- Deep Agents (Python): <https://github.com/langchain-ai/deepagents>
+- Deep Agents (JS): <https://github.com/langchain-ai/deepagentsjs>
+- Ink: <https://github.com/vadimdemedes/ink>
 - Docker Sandboxes docs: <https://docs.docker.com/ai/sandboxes/>
 - DeepSeek API docs: <https://api-docs.deepseek.com/>
 
