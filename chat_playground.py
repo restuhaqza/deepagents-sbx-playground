@@ -32,16 +32,18 @@ Inside the chat, type ``/help`` for commands and ``/exit`` (or Ctrl-C) to leave.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import shutil
 import subprocess
 import sys
+import time
 import uuid
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import IO, Any, Protocol
 
 from deepagents import create_deep_agent
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -69,6 +71,11 @@ except ModuleNotFoundError as exc:  # pragma: no cover - import-time guard
 
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.errors import GraphRecursionError
+from rich.console import Console as RichConsole
+from rich.console import Group
+from rich.live import Live
+from rich.markdown import Markdown
+from rich.text import Text as RichText
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -76,6 +83,9 @@ from langgraph.errors import GraphRecursionError
 
 ENV_FILES: tuple[str, ...] = (".env", ".env.local")
 """Loaded in order; ``.env.local`` overrides ``.env`` (and stays git-ignored)."""
+
+_MARKDOWN_REFRESH_SECONDS: float = 0.05
+"""Throttle for live Markdown re-rendering (~20 fps max)."""
 
 PROVIDER_DEFAULTS: dict[str, tuple[str, str]] = {
     # provider -> (default model, default base url)
@@ -87,6 +97,34 @@ PROVIDER_KEY_ENV: dict[str, tuple[str, ...]] = {
     "deepseek": ("LLM_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY"),
     "openai": ("LLM_API_KEY", "OPENAI_API_KEY"),
 }
+
+CONTEXT_WINDOWS: dict[str, int] = {
+    # model name -> context window in tokens. Used to render context usage (%).
+    "deepseek-flash": 1_000_000,
+    "deepseek-v4-flash": 1_000_000,
+    "deepseek-v4.1-flash": 1_000_000,
+    "deepseek-v4-pro": 1_000_000,
+    "deepseek-chat": 128_000,
+    "deepseek-reasoner": 128_000,
+}
+
+
+def guess_context_window(model: str) -> int | None:
+    """Best-effort context window for ``model``, or ``None`` if unknown.
+
+    Handles gateway-prefixed names (``cmc/deepseek/deepseek-v4.1-flash``) by
+    matching both the full name and its last path segment.
+    """
+    key = model.strip().lower()
+    if key in CONTEXT_WINDOWS:
+        return CONTEXT_WINDOWS[key]
+    tail = key.rsplit("/", 1)[-1]
+    if tail in CONTEXT_WINDOWS:
+        return CONTEXT_WINDOWS[tail]
+    if "deepseek" in key:
+        return 1_000_000
+    return None
+
 
 DEFAULT_SYSTEM_PROMPT = """\
 You are a coding agent running inside a disposable Docker Cloud Sandbox microVM.
@@ -125,13 +163,55 @@ Anything else is sent to the agent as a request."""
 # ---------------------------------------------------------------------------
 
 
+class OutputSink(Protocol):
+    """Where a turn's output goes: the plain terminal or the Textual TUI.
+
+    :class:`TurnRenderer` and the slash commands only talk to this surface, so
+    the same agent loop drives both the inline REPL and the full-screen app.
+    """
+
+    def assistant_start(self) -> None: ...
+    def assistant_delta(self, text: str) -> None: ...
+    def assistant_end(self) -> None: ...
+    def reasoning_start(self) -> None: ...
+    def reasoning_delta(self, text: str) -> None: ...
+    def reasoning_end(self) -> None: ...
+    def thinking(self) -> None: ...
+    def tool_call(self, name: str, args: str) -> None: ...
+    def tool_result(self, name: str | None, text: str) -> None: ...
+    def turn_metrics(self, metrics: TurnMetrics, context_window: int | None) -> None: ...
+    def session_metrics(self, session: SessionMetrics) -> None: ...
+    def no_activity(self) -> None: ...
+    def notice(self, kind: str, text: str) -> None: ...
+    def rule(self, title: str = "") -> None: ...
+    def clear(self) -> None: ...
+
+
 class Console:
-    """Tiny ANSI helper that no-ops when colour is disabled."""
+    """Plain-terminal :class:`OutputSink` with ANSI colour and Markdown rendering.
 
-    _ENABLED = sys.stdout.isatty()
+    Assistant messages are rendered as Markdown. On a TTY they stream live via
+    :class:`rich.live.Live`; on a pipe (or with Markdown disabled) they fall back
+    to plain text so output stays clean for logs.
+    """
 
-    def __init__(self, *, no_color: bool = False) -> None:
-        self.color = self._ENABLED and not no_color and os.environ.get("NO_COLOR") is None
+    def __init__(
+        self,
+        *,
+        no_color: bool = False,
+        stream: IO[str] | None = None,
+        render_markdown: bool = True,
+    ) -> None:
+        self.stream: IO[str] = stream if stream is not None else sys.stdout
+        is_tty = getattr(self.stream, "isatty", lambda: False)()
+        self.color = is_tty and not no_color and os.environ.get("NO_COLOR") is None
+        self.render_markdown = render_markdown
+        self.rich = RichConsole(file=self.stream, force_terminal=self.color, highlight=False)
+        self._live: Live | None = None
+        self._markdown: list[str] = []
+        self._last_live_update = 0.0
+
+    # -- primitives -------------------------------------------------------
 
     def paint(self, code: str, text: str) -> str:
         if not self.color:
@@ -139,32 +219,152 @@ class Console:
         return f"\033[{code}m{text}\033[0m"
 
     def write(self, text: str) -> None:
-        sys.stdout.write(text)
-        sys.stdout.flush()
+        self.stream.write(text)
+        self.stream.flush()
 
     def line(self, text: str = "") -> None:
-        sys.stdout.write(text + "\n")
-        sys.stdout.flush()
+        self.stream.write(text + "\n")
+        self.stream.flush()
+
+    # -- Markdown streaming ----------------------------------------------
+
+    def _markdown_renderable(self, content: str) -> Any:
+        prefix = RichText("assistant \u203a", style="bold cyan")
+        return Group(prefix, Markdown(content)) if content else prefix
+
+    def _stop_live(self) -> None:
+        if self._live is not None:
+            self._live.stop()
+            self._live = None
+
+    # -- OutputSink -------------------------------------------------------
+
+    def assistant_start(self) -> None:
+        self._stop_live()
+        self._markdown.clear()
+        self._last_live_update = 0.0
+        if not self.render_markdown:
+            self.write(self.paint("1;36", "assistant \u203a "))
+            return
+        if self.color:  # stream the Markdown live
+            self._live = Live(console=self.rich, refresh_per_second=12, vertical_overflow="visible")
+            self._live.start()
+            self._live.update(self._markdown_renderable(""))
+
+    def assistant_delta(self, text: str) -> None:
+        if not self.render_markdown:
+            self.write(text)
+            return
+        self._markdown.append(text)
+        if self._live is not None:
+            now = time.monotonic()
+            if now - self._last_live_update >= _MARKDOWN_REFRESH_SECONDS:
+                self._last_live_update = now
+                self._live.update(self._markdown_renderable("".join(self._markdown)))
+
+    def assistant_end(self) -> None:
+        if not self.render_markdown:
+            self.line()
+            return
+        content = "".join(self._markdown).strip()
+        self._markdown.clear()
+        if self._live is not None:
+            if content:
+                self._live.update(self._markdown_renderable(content))
+            self._live.stop()
+            self._live = None
+        elif content:
+            self.rich.print(self._markdown_renderable(content), soft_wrap=False)
+        self.stream.flush()
+
+    def reasoning_start(self) -> None:
+        self._stop_live()
+        self.write(self.paint("90", "  \U0001f9e0 "))
+
+    def reasoning_delta(self, text: str) -> None:
+        self.write(self.paint("90", text))
+
+    def reasoning_end(self) -> None:
+        self.line()
+
+    def thinking(self) -> None:
+        self._stop_live()
+        self.line(self.paint("90", "  \U0001f9e0 thinking\u2026"))
+
+    def tool_call(self, name: str, args: str) -> None:
+        self._stop_live()
+        header = self.paint("35", f"  \u2699 {name}")
+        self.line(f"{header} {self.paint('90', args)}")
+
+    def tool_result(self, name: str | None, text: str) -> None:
+        self._stop_live()
+        label = self.paint("32", "     \u21b3 ")
+        suffix = f" {self.paint('90', f'[{name}]')}" if name else ""
+        self.line(label + self.paint("90", _indent(text)) + suffix)
+
+    def turn_metrics(self, metrics: TurnMetrics, context_window: int | None) -> None:
+        self._stop_live()
+        if metrics.model_calls == 0:
+            return
+        speed = f"{metrics.tps:.1f} tok/s" if metrics.tps else "n/a tok/s"
+        output = f"out {_fmt_int(metrics.output_tokens)}"
+        if metrics.reasoning_tokens:
+            output += f" (reasoning {_fmt_int(metrics.reasoning_tokens)})"
+        duration = f"{metrics.generation_seconds:.1f}s" if metrics.generation_seconds else "n/a"
+        self.dim(f"  \u23f1  {speed}  \u00b7  {output} in {duration}")
+        if metrics.context_tokens is not None:
+            used = _fmt_int(metrics.context_tokens)
+            if context_window:
+                percent = metrics.context_tokens / context_window * 100
+                self.dim(f"  \u23e3  context {used} / {_fmt_int(context_window)} tok ({percent:.1f}%)")
+            else:
+                self.dim(f"  \u23e3  context {used} tok")
+
+    def session_metrics(self, session: SessionMetrics) -> None:
+        self._stop_live()
+        if session.turns == 0 or session.total_tokens == 0:
+            return
+        speed = f"{session.tps:.1f} tok/s avg" if session.tps else "n/a tok/s"
+        self.dim(
+            f"  \u03a3  session  \u00b7  {session.turns} turn(s)  \u00b7  "
+            f"in {_fmt_int(session.input_tokens)} / out {_fmt_int(session.output_tokens)} tok  \u00b7  {speed}"
+        )
+
+    def no_activity(self) -> None:
+        self._stop_live()
+        self.dim("  (the agent produced no visible output)")
+
+    def notice(self, kind: str, text: str) -> None:
+        self._stop_live()
+        code = {"info": "36", "ok": "32", "warn": "33", "error": "31", "dim": "90"}.get(kind)
+        self.line(self.paint(code, text) if code else text)
 
     def rule(self, title: str = "") -> None:
-        self.line(self.paint("90", "─" * 72))
+        self._stop_live()
+        self.line(self.paint("90", "\u2500" * 72))
         if title:
             self.line(self.paint("1", title))
 
+    def clear(self) -> None:
+        self._stop_live()
+        self.write("\033[2J\033[H" if self.color else "\n" * 40)
+
+    # -- convenience aliases (startup, sandbox lifecycle, checks) ---------
+
     def info(self, text: str) -> None:
-        self.line(self.paint("36", text))
+        self.notice("info", text)
 
     def ok(self, text: str) -> None:
-        self.line(self.paint("32", text))
+        self.notice("ok", text)
 
     def warn(self, text: str) -> None:
-        self.line(self.paint("33", text))
+        self.notice("warn", text)
 
     def error(self, text: str) -> None:
-        self.line(self.paint("31", text))
+        self.notice("error", text)
 
     def dim(self, text: str) -> None:
-        self.line(self.paint("90", text))
+        self.notice("dim", text)
 
 
 def _clip(text: str, limit: int) -> str:
@@ -237,13 +437,18 @@ def _env_bool(name: str, default: bool) -> bool:
 
 
 def _env_int(name: str, default: int) -> int:
+    parsed = _env_int_opt(name)
+    return default if parsed is None else parsed
+
+
+def _env_int_opt(name: str) -> int | None:
     value = _env_str(name)
     if value is None:
-        return default
+        return None
     try:
         return int(value)
     except ValueError:
-        return default
+        return None
 
 
 def _env_float(name: str) -> float | None:
@@ -268,10 +473,13 @@ class Config:
     temperature: float | None
     reasoning_effort: str | None
     thinking: str
+    context_window: int | None
     # agent
     system_prompt: str
     recursion_limit: int
     show_reasoning: bool
+    show_metrics: bool
+    render_markdown: bool
     # sandbox
     cloud: bool
     shape: str
@@ -348,6 +556,10 @@ def build_config(args: argparse.Namespace, env_files: list[str]) -> Config:
     if not system_prompt:
         system_prompt = _env_str("AGENT_SYSTEM_PROMPT", "") or ""
 
+    context_window = args.context_window if args.context_window is not None else _env_int_opt("LLM_CONTEXT_WINDOW")
+    if context_window is None:
+        context_window = guess_context_window(model)
+
     return Config(
         provider=provider,
         model=model,
@@ -356,9 +568,12 @@ def build_config(args: argparse.Namespace, env_files: list[str]) -> Config:
         temperature=args.temperature if args.temperature is not None else _env_float("LLM_TEMPERATURE"),
         reasoning_effort=args.reasoning_effort or _env_str("LLM_REASONING_EFFORT"),
         thinking=(args.thinking or _env_str("LLM_THINKING", "enabled") or "enabled").lower(),
+        context_window=context_window,
         system_prompt=system_prompt,
         recursion_limit=args.recursion_limit or _env_int("AGENT_RECURSION_LIMIT", 60),
         show_reasoning=args.show_reasoning or _env_bool("AGENT_SHOW_REASONING", False),
+        show_metrics=not args.no_metrics and _env_bool("AGENT_SHOW_METRICS", True),
+        render_markdown=not args.no_markdown and _env_bool("RENDER_MARKDOWN", True),
         cloud=not args.local and _env_bool("SBX_CLOUD", True),
         shape=shape,
         ttl=args.ttl or _env_str("SBX_TTL", "30m") or "30m",
@@ -393,6 +608,7 @@ def build_model(cfg: Config) -> BaseChatModel:
             "api_key": cfg.api_key,
             "api_base": cfg.base_url,
             "max_retries": 2,
+            "stream_usage": True,  # include token usage on the streamed response
         }
         if cfg.reasoning_effort:
             kwargs["reasoning_effort"] = cfg.reasoning_effort
@@ -408,6 +624,7 @@ def build_model(cfg: Config) -> BaseChatModel:
         "api_key": cfg.api_key,
         "base_url": cfg.base_url,
         "max_retries": 2,
+        "stream_usage": True,
     }
     if cfg.temperature is not None:
         openai_kwargs["temperature"] = cfg.temperature
@@ -426,40 +643,131 @@ def build_agent(cfg: Config, backend: SbxSandbox) -> Any:
 
 
 # ---------------------------------------------------------------------------
+# Usage metrics (throughput + context)
+# ---------------------------------------------------------------------------
+
+
+def _fmt_int(value: int) -> str:
+    return f"{value:,}"
+
+
+@dataclass
+class TurnMetrics:
+    """Token and timing metrics for a single turn."""
+
+    context_tokens: int | None = None
+    """Prompt tokens of the *last* model call: the current context size."""
+
+    input_tokens: int = 0
+    """Sum of prompt tokens across every model call in the turn (billed input)."""
+
+    output_tokens: int = 0
+    reasoning_tokens: int = 0
+    total_tokens: int = 0
+    model_calls: int = 0
+    generation_seconds: float = 0.0
+
+    _generation_started: float | None = field(default=None, repr=False)
+
+    def begin_generation(self) -> None:
+        if self._generation_started is None:
+            self._generation_started = time.monotonic()
+
+    def end_generation(self) -> None:
+        if self._generation_started is not None:
+            self.generation_seconds += time.monotonic() - self._generation_started
+            self._generation_started = None
+
+    def add_usage(self, usage: Mapping[str, Any]) -> None:
+        self.model_calls += 1
+        prompt = usage.get("input_tokens")
+        if prompt is not None:
+            self.input_tokens += int(prompt)
+            self.context_tokens = int(prompt)
+        self.output_tokens += int(usage.get("output_tokens") or 0)
+        self.total_tokens += int(usage.get("total_tokens") or 0)
+        details = usage.get("output_token_details")
+        if isinstance(details, Mapping):
+            self.reasoning_tokens += int(details.get("reasoning") or 0)
+
+    @property
+    def tps(self) -> float | None:
+        """Output tokens per second of model generation, or ``None`` if unknown."""
+        if self.generation_seconds > 0 and self.output_tokens > 0:
+            return self.output_tokens / self.generation_seconds
+        return None
+
+
+@dataclass
+class SessionMetrics:
+    """Cumulative metrics across a chat session."""
+
+    turns: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    total_tokens: int = 0
+    generation_seconds: float = 0.0
+
+    def add(self, turn: TurnMetrics) -> None:
+        self.turns += 1
+        self.input_tokens += turn.input_tokens
+        self.output_tokens += turn.output_tokens
+        self.total_tokens += turn.total_tokens
+        self.generation_seconds += turn.generation_seconds
+
+    @property
+    def tps(self) -> float | None:
+        if self.generation_seconds > 0 and self.output_tokens > 0:
+            return self.output_tokens / self.generation_seconds
+        return None
+
+
+# ---------------------------------------------------------------------------
 # Streaming renderer
 # ---------------------------------------------------------------------------
 
 
 class TurnRenderer:
-    """Render one agent turn: live assistant text, tool calls, tool results."""
+    """Render one agent turn: live text, tool calls, tool results, and metrics."""
 
-    def __init__(self, console: Console, *, show_reasoning: bool, max_args: int = 600, max_result: int = 1400) -> None:
-        self.console = console
+    def __init__(
+        self,
+        sink: OutputSink,
+        *,
+        show_reasoning: bool,
+        show_metrics: bool = True,
+        context_window: int | None = None,
+        max_args: int = 600,
+        max_result: int = 1400,
+    ) -> None:
+        self.sink = sink
         self.show_reasoning = show_reasoning
+        self.show_metrics = show_metrics
+        self.context_window = context_window
         self.max_args = max_args
         self.max_result = max_result
+        self.metrics = TurnMetrics()
         self._text_open = False
         self._reasoning_open = False
         self._thinking_announced = False
         self._saw_activity = False
-        self.usage: dict[str, Any] | None = None
 
     # -- state helpers ----------------------------------------------------
 
     def _close_text(self) -> None:
         if self._text_open:
-            self.console.line()
+            self.sink.assistant_end()
             self._text_open = False
 
     def _close_reasoning(self) -> None:
         if self._reasoning_open:
-            self.console.line()
+            self.sink.reasoning_end()
             self._reasoning_open = False
 
     def _open_text(self) -> None:
         self._close_reasoning()
         if not self._text_open:
-            self.console.write(self.console.paint("1;36", "assistant \u203a "))
+            self.sink.assistant_start()
             self._text_open = True
 
     # -- event handling ---------------------------------------------------
@@ -473,12 +781,16 @@ class TurnRenderer:
     def _handle_message(self, message: Any, metadata: dict[str, Any]) -> None:
         node = (metadata or {}).get("langgraph_node")
         if node == "tools":
+            self.metrics.end_generation()
             self._close_text()
             self._close_reasoning()
             self._print_tool_result(message)
             return
         if node not in (None, "model"):
             return
+
+        # Any model chunk means the model is generating: start the clock.
+        self.metrics.begin_generation()
 
         reasoning = ""
         extra = getattr(message, "additional_kwargs", None) or {}
@@ -490,21 +802,21 @@ class TurnRenderer:
             self._emit_reasoning(reasoning)
         if text:
             self._open_text()
-            self.console.write(text)
+            self.sink.assistant_delta(text)
             self._saw_activity = True
 
     def _emit_reasoning(self, reasoning: str) -> None:
         if not self.show_reasoning:
             if not self._thinking_announced:
                 self._close_text()
-                self.console.line(self.console.paint("90", "  \U0001f9e0 thinking\u2026"))
+                self.sink.thinking()
                 self._thinking_announced = True
             return
         if not self._reasoning_open:
             self._close_text()
-            self.console.write(self.console.paint("90", "  \U0001f9e0 "))
+            self.sink.reasoning_start()
             self._reasoning_open = True
-        self.console.write(self.console.paint("90", reasoning))
+        self.sink.reasoning_delta(reasoning)
         self._saw_activity = True
 
     def _handle_update(self, payload: Any) -> None:
@@ -514,9 +826,11 @@ class TurnRenderer:
             if not isinstance(update, dict) or node != "model":
                 continue
             for message in update.get("messages", []) or []:
+                # A model-node update means that generation step finished.
+                self.metrics.end_generation()
                 usage = getattr(message, "usage_metadata", None)
-                if usage:
-                    self.usage = usage
+                if isinstance(usage, Mapping):
+                    self.metrics.add_usage(usage)
                 for call in getattr(message, "tool_calls", None) or []:
                     self._print_tool_call(call)
 
@@ -532,31 +846,24 @@ class TurnRenderer:
             rendered = json.dumps(args, ensure_ascii=False, default=str)
         except (TypeError, ValueError):
             rendered = str(args)
-        header = self.console.paint("35", f"  \u2699 {name}")
-        self.console.line(f"{header} {self.console.paint('90', _clip(rendered, self.max_args))}")
+        self.sink.tool_call(name, _clip(rendered, self.max_args))
         self._saw_activity = True
 
     def _print_tool_result(self, message: Any) -> None:
         name = getattr(message, "name", None)
-        text = _content_text(getattr(message, "content", "")).strip()
-        if not text:
-            text = "(no output)"
-        clipped = _clip(text, self.max_result)
-        label = self.console.paint("32", "     \u21b3 ")
-        suffix = f" {self.console.paint('90', f'[{name}]')}" if name else ""
-        self.console.line(label + self.console.paint("90", _indent(clipped)) + suffix)
+        text = _content_text(getattr(message, "content", "")).strip() or "(no output)"
+        self.sink.tool_result(name, _clip(text, self.max_result))
         self._saw_activity = True
 
-    def finish(self) -> None:
+    def finish(self) -> TurnMetrics:
+        self.metrics.end_generation()
         self._close_text()
         self._close_reasoning()
         if not self._saw_activity:
-            self.console.dim("  (the agent produced no visible output)")
-        if self.usage:
-            prompt = self.usage.get("input_tokens")
-            completion = self.usage.get("output_tokens")
-            total = self.usage.get("total_tokens")
-            self.console.dim(f"  tokens: in={prompt} out={completion} total={total}")
+            self.sink.no_activity()
+        if self.show_metrics:
+            self.sink.turn_metrics(self.metrics, self.context_window)
+        return self.metrics
 
 
 # ---------------------------------------------------------------------------
@@ -619,106 +926,104 @@ def _print_entry(entry: Any) -> str:
     return f"  {entry}"
 
 
-def _cmd_help(_args: list[str], _cfg: Config, _sandbox: SbxSandbox, console: Console, _thread: dict[str, str]) -> None:
-    console.line(_HELP)
+def _cmd_help(_args: list[str], _cfg: Config, _sandbox: SbxSandbox, sink: OutputSink, _thread: dict[str, str]) -> None:
+    sink.notice("plain", _HELP)
 
 
-def _cmd_reset(_args: list[str], _cfg: Config, _sandbox: SbxSandbox, console: Console, thread: dict[str, str]) -> None:
+def _cmd_reset(_args: list[str], _cfg: Config, _sandbox: SbxSandbox, sink: OutputSink, thread: dict[str, str]) -> None:
     thread["id"] = uuid.uuid4().hex
-    console.ok("Started a fresh conversation (thread reset). Sandbox is unchanged.")
+    sink.notice("ok", "Started a fresh conversation (thread reset). Sandbox is unchanged.")
 
 
-def _cmd_sandbox(_args: list[str], cfg: Config, sandbox: SbxSandbox, console: Console, _thread: dict[str, str]) -> None:
+def _cmd_sandbox(_args: list[str], cfg: Config, sandbox: SbxSandbox, sink: OutputSink, _thread: dict[str, str]) -> None:
     target = "cloud" if cfg.cloud else "local"
-    console.line(f"  name        : {sandbox.name}")
-    console.line(f"  id          : {sandbox.id}")
-    console.line(f"  target      : {target} ({cfg.shape}, {cfg.cpus} vCPU / {cfg.memory})")
-    console.line(f"  ttl         : {cfg.ttl}")
-    console.line(f"  working dir : {sandbox.working_dir}")
+    sink.notice("plain", f"  name        : {sandbox.name}")
+    sink.notice("plain", f"  id          : {sandbox.id}")
+    sink.notice("plain", f"  target      : {target} ({cfg.shape}, {cfg.cpus} vCPU / {cfg.memory})")
+    sink.notice("plain", f"  ttl         : {cfg.ttl}")
+    sink.notice("plain", f"  working dir : {sandbox.working_dir}")
 
 
-def _cmd_ls(args: list[str], _cfg: Config, sandbox: SbxSandbox, console: Console, _thread: dict[str, str]) -> None:
+def _cmd_ls(args: list[str], _cfg: Config, sandbox: SbxSandbox, sink: OutputSink, _thread: dict[str, str]) -> None:
     path = args[0] if args else sandbox.working_dir
     listing = sandbox.ls(path)
     if listing.error:
-        console.error(f"ls {path}: {listing.error}")
+        sink.notice("error", f"ls {path}: {listing.error}")
     elif not listing.entries:
-        console.dim(f"(empty) {path}")
+        sink.notice("dim", f"(empty) {path}")
     else:
-        console.line(f"  {path}")
+        sink.notice("plain", f"  {path}")
         for entry in listing.entries:
-            console.line(_print_entry(entry))
+            sink.notice("plain", _print_entry(entry))
 
 
-def _cmd_read(args: list[str], _cfg: Config, sandbox: SbxSandbox, console: Console, _thread: dict[str, str]) -> None:
+def _cmd_read(args: list[str], _cfg: Config, sandbox: SbxSandbox, sink: OutputSink, _thread: dict[str, str]) -> None:
     if not args:
-        console.warn("usage: /read <sandbox-path>")
+        sink.notice("warn", "usage: /read <sandbox-path>")
         return
     response = sandbox.read(args[0])
     if response.error or response.file_data is None:
-        console.error(f"read {args[0]}: {response.error or 'no data'}")
+        sink.notice("error", f"read {args[0]}: {response.error or 'no data'}")
         return
-    content = str(response.file_data["content"])
-    console.rule(f"{args[0]} ({response.total_lines} lines)")
-    console.write(content)
-    if not content.endswith("\n"):
-        console.line()
+    content = str(response.file_data["content"]).rstrip("\n")
+    sink.rule(f"{args[0]} ({response.total_lines} lines)")
+    sink.notice("plain", content)
 
 
-def _cmd_download(args: list[str], cfg: Config, sandbox: SbxSandbox, console: Console, _thread: dict[str, str]) -> None:
+def _cmd_download(args: list[str], cfg: Config, sandbox: SbxSandbox, sink: OutputSink, _thread: dict[str, str]) -> None:
     if not args:
-        console.warn("usage: /download <sandbox-path> [local-name]")
+        sink.notice("warn", "usage: /download <sandbox-path> [local-name]")
         return
     remote = args[0]
     local_name = args[1] if len(args) > 1 else Path(remote).name
     destination = Path(cfg.download_dir) / local_name
     result = sandbox.download_files([remote])[0]
     if result.error or result.content is None:
-        console.error(f"download {remote}: {result.error or 'no content'}")
+        sink.notice("error", f"download {remote}: {result.error or 'no content'}")
         return
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_bytes(result.content)
-    console.ok(f"Saved {len(result.content)} bytes to {destination}")
+    sink.notice("ok", f"Saved {len(result.content)} bytes to {destination}")
 
 
-def _cmd_ttl(_args: list[str], cfg: Config, sandbox: SbxSandbox, console: Console, _thread: dict[str, str]) -> None:
+def _cmd_ttl(_args: list[str], cfg: Config, sandbox: SbxSandbox, sink: OutputSink, _thread: dict[str, str]) -> None:
     if not cfg.cloud:
-        console.warn("TTL applies to cloud sandboxes only.")
+        sink.notice("warn", "TTL applies to cloud sandboxes only.")
         return
     ttl = sandbox.ttl()
-    console.line(f"  {json.dumps(ttl, default=str) if ttl else '(no ttl reported)'}")
+    sink.notice("plain", f"  {json.dumps(ttl, default=str) if ttl else '(no ttl reported)'}")
 
 
-def _cmd_extend(args: list[str], cfg: Config, sandbox: SbxSandbox, console: Console, _thread: dict[str, str]) -> None:
+def _cmd_extend(args: list[str], cfg: Config, sandbox: SbxSandbox, sink: OutputSink, _thread: dict[str, str]) -> None:
     if not cfg.cloud:
-        console.warn("TTL applies to cloud sandboxes only.")
+        sink.notice("warn", "TTL applies to cloud sandboxes only.")
     elif not args:
-        console.warn("usage: /extend <duration>  (e.g. /extend 15m)")
+        sink.notice("warn", "usage: /extend <duration>  (e.g. /extend 15m)")
     else:
         extended = sandbox.extend_ttl(args[0])
-        console.ok(f"TTL extended: {json.dumps(extended, default=str) if extended else '(done)'}")
+        sink.notice("ok", f"TTL extended: {json.dumps(extended, default=str) if extended else '(done)'}")
 
 
 def _cmd_reasoning(
-    args: list[str], cfg: Config, _sandbox: SbxSandbox, console: Console, _thread: dict[str, str]
+    args: list[str], cfg: Config, _sandbox: SbxSandbox, sink: OutputSink, _thread: dict[str, str]
 ) -> None:
     if not args:
-        console.line(f"  reasoning display: {'on' if cfg.show_reasoning else 'off'}")
+        sink.notice("plain", f"  reasoning display: {'on' if cfg.show_reasoning else 'off'}")
     elif args[0].lower() in {"on", "true", "1"}:
         cfg.show_reasoning = True
-        console.ok("Reasoning display: on")
+        sink.notice("ok", "Reasoning display: on")
     elif args[0].lower() in {"off", "false", "0"}:
         cfg.show_reasoning = False
-        console.ok("Reasoning display: off")
+        sink.notice("ok", "Reasoning display: off")
     else:
-        console.warn("usage: /reasoning [on|off]")
+        sink.notice("warn", "usage: /reasoning [on|off]")
 
 
-def _cmd_clear(_args: list[str], _cfg: Config, _sandbox: SbxSandbox, console: Console, _thread: dict[str, str]) -> None:
-    console.write("\033[2J\033[H" if console.color else "\n" * 40)
+def _cmd_clear(_args: list[str], _cfg: Config, _sandbox: SbxSandbox, sink: OutputSink, _thread: dict[str, str]) -> None:
+    sink.clear()
 
 
-CommandHandler = Callable[[list[str], Config, SbxSandbox, Console, "dict[str, str]"], None]
+CommandHandler = Callable[[list[str], Config, SbxSandbox, OutputSink, "dict[str, str]"], None]
 
 _EXIT_COMMANDS: frozenset[str] = frozenset({"/exit", "/quit", "/q"})
 
@@ -739,7 +1044,7 @@ _COMMANDS: dict[str, CommandHandler] = {
 }
 
 
-def handle_command(line: str, cfg: Config, sandbox: SbxSandbox, console: Console, thread: dict[str, str]) -> bool:
+def handle_command(line: str, cfg: Config, sandbox: SbxSandbox, sink: OutputSink, thread: dict[str, str]) -> bool:
     """Run a slash command. Returns False to signal 'exit'."""
     parts = line.strip().split()
     command = parts[0].lower()
@@ -747,9 +1052,9 @@ def handle_command(line: str, cfg: Config, sandbox: SbxSandbox, console: Console
         return False
     handler = _COMMANDS.get(command)
     if handler is None:
-        console.warn(f"Unknown command {command!r}. Type /help for the list.")
+        sink.notice("warn", f"Unknown command {command!r}. Type /help for the list.")
     else:
-        handler(parts[1:], cfg, sandbox, console, thread)
+        handler(parts[1:], cfg, sandbox, sink, thread)
     return True
 
 
@@ -758,8 +1063,13 @@ def handle_command(line: str, cfg: Config, sandbox: SbxSandbox, console: Console
 # ---------------------------------------------------------------------------
 
 
-def run_turn(text: str, cfg: Config, agent: Any, console: Console, thread: dict[str, str]) -> None:
-    renderer = TurnRenderer(console, show_reasoning=cfg.show_reasoning)
+def run_turn(text: str, cfg: Config, agent: Any, sink: OutputSink, thread: dict[str, str]) -> TurnMetrics:
+    renderer = TurnRenderer(
+        sink,
+        show_reasoning=cfg.show_reasoning,
+        show_metrics=cfg.show_metrics,
+        context_window=cfg.context_window,
+    )
     config = {"configurable": {"thread_id": thread["id"]}, "recursion_limit": cfg.recursion_limit}
     try:
         for mode, payload in agent.stream(
@@ -769,16 +1079,17 @@ def run_turn(text: str, cfg: Config, agent: Any, console: Console, thread: dict[
         ):
             renderer.handle(mode, payload)
     except GraphRecursionError:
-        console.error(f"\nHit the recursion limit ({cfg.recursion_limit} steps). The turn was stopped.")
-        console.dim("Raise AGENT_RECURSION_LIMIT or --recursion-limit to allow longer runs.")
+        sink.notice("error", f"\nHit the recursion limit ({cfg.recursion_limit} steps). The turn was stopped.")
+        sink.notice("dim", "Raise AGENT_RECURSION_LIMIT or --recursion-limit to allow longer runs.")
     except KeyboardInterrupt:
-        console.error("\nTurn interrupted.")
-    finally:
-        renderer.finish()
+        sink.notice("error", "\nTurn interrupted.")
+    return renderer.finish()
 
 
 def run_repl(cfg: Config, sandbox: SbxSandbox, agent: Any, console: Console) -> None:
+    """The inline (``--plain``) chat loop."""
     thread = {"id": uuid.uuid4().hex}
+    session = SessionMetrics()
     console.rule()
     console.dim("Type /help for commands. Ctrl-C or /exit to leave.")
     console.line()
@@ -802,7 +1113,9 @@ def run_repl(cfg: Config, sandbox: SbxSandbox, agent: Any, console: Console) -> 
             continue
 
         console.line()
-        run_turn(text, cfg, agent, console, thread)
+        session.add(run_turn(text, cfg, agent, console, thread))
+        if cfg.show_metrics:
+            console.session_metrics(session)
         console.line()
 
 
@@ -825,6 +1138,8 @@ def run_checks(cfg: Config, console: Console) -> int:
     console.line(f"  LLM base url : {cfg.base_url}")
     effort = f" (effort={cfg.reasoning_effort})" if cfg.reasoning_effort else ""
     console.line(f"  thinking     : {cfg.thinking}{effort}")
+    window = _fmt_int(cfg.context_window) if cfg.context_window else "unknown"
+    console.line(f"  context win  : {window}")
     target = "cloud" if cfg.cloud else "local"
     console.line(f"  sandbox      : {target} shape={cfg.shape} ttl={cfg.ttl} timeout={cfg.timeout}s")
 
@@ -892,11 +1207,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--reasoning-effort", choices=["low", "medium", "high", "max"], help="DeepSeek reasoning effort."
     )
     model.add_argument("--show-reasoning", action="store_true", help="Stream the model's reasoning content.")
+    model.add_argument("--context-window", type=int, help="Context window in tokens (for the usage %% display).")
 
     agent = parser.add_argument_group("agent (env: AGENT_*)")
     agent.add_argument("--system-prompt", help="Extra system prompt appended to the default.")
     agent.add_argument("--system-prompt-file", help="Read extra system prompt from a file.")
     agent.add_argument("--recursion-limit", type=int, help="Max agent steps per turn.")
+    agent.add_argument("--no-metrics", action="store_true", help="Hide the tok/s + context metrics line.")
 
     sandbox = parser.add_argument_group("sandbox (env: SBX_*)")
     sandbox.add_argument("--shape", choices=sorted(CLOUD_SHAPES), help="Billable cloud shape.")
@@ -909,7 +1226,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     sandbox.add_argument("--yes", action="store_true", help="Skip the confirmation prompt.")
 
     ui = parser.add_argument_group("output")
+    ui.add_argument("--plain", action="store_true", help="Use the inline REPL instead of the full-screen TUI.")
     ui.add_argument("--no-color", action="store_true", help="Disable ANSI colours.")
+    ui.add_argument("--no-markdown", action="store_true", help="Render assistant text as plain text.")
     ui.add_argument("--download-dir", help="Where /download saves files.")
 
     return parser.parse_args(argv)
@@ -938,6 +1257,20 @@ def confirm(cfg: Config, console: Console) -> bool:
     return answer in {"y", "yes"}
 
 
+def _select_ui(args: argparse.Namespace, cfg: Config, console: Console) -> bool:
+    """Decide between the full-screen TUI and the inline REPL; announce the target."""
+    if args.plain or not sys.stdout.isatty():
+        print_banner(cfg, console)
+        return False
+    if importlib.util.find_spec("textual") is None:
+        console.warn("Textual is not installed; falling back to the inline REPL (run `uv sync`).")
+        print_banner(cfg, console)
+        return False
+    if cfg.cloud:
+        console.warn("Cloud sandbox is BILLABLE while it exists (auto-removed on exit).")
+    return True
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     console = Console(no_color=True)  # early console; recoloured after config resolves
@@ -948,12 +1281,12 @@ def main(argv: list[str] | None = None) -> int:
         console.error(f"Configuration error: {exc}")
         return 2
 
-    console = Console(no_color=cfg.no_color)
+    console = Console(no_color=cfg.no_color, render_markdown=cfg.render_markdown)
 
     if args.check:
         return run_checks(cfg, console)
 
-    print_banner(cfg, console)
+    use_tui = _select_ui(args, cfg, console)
     if not confirm(cfg, console):
         console.dim("Aborted \u2014 nothing was created.")
         return 1
@@ -962,7 +1295,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         sandbox = create_sandbox(cfg, console)
         agent = build_agent(cfg, sandbox)
-        run_repl(cfg, sandbox, agent, console)
+        if use_tui:
+            from chat_tui import run_tui  # noqa: PLC0415 - deferred to avoid an import cycle
+
+            run_tui(cfg, sandbox, agent)
+        else:
+            run_repl(cfg, sandbox, agent, console)
     except KeyboardInterrupt:
         console.line()
         console.info("Interrupted.")
