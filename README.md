@@ -22,6 +22,8 @@ a `.env` file.
 
 ## Quick start (chat)
 
+Requires Python 3.12–3.14. `uv` reads `.python-version` and selects 3.12 automatically.
+
 ```bash
 # 1. Docker Sandboxes prerequisites (once)
 sbx login
